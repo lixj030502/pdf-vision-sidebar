@@ -72,7 +72,15 @@ const els = {
   targetLangSelect: document.getElementById("targetLangSelect"),
   fastModeCheckbox: document.getElementById("fastModeCheckbox"),
   useContextCheckbox: document.getElementById("useContextCheckbox"),
-  extraPromptInput: document.getElementById("extraPromptInput")
+  extraPromptInput: document.getElementById("extraPromptInput"),
+  selectionPill: document.getElementById("selectionPill"),
+  glossaryCard: document.getElementById("glossaryCard"),
+  glossaryTerm: document.getElementById("glossaryTerm"),
+  glossaryStatus: document.getElementById("glossaryStatus"),
+  glossaryRetryBtn: document.getElementById("glossaryRetryBtn"),
+  glossaryCopyBtn: document.getElementById("glossaryCopyBtn"),
+  glossaryCloseBtn: document.getElementById("glossaryCloseBtn"),
+  glossaryBody: document.getElementById("glossaryBody")
 };
 
 let settings = { ...DEFAULT_SETTINGS };
@@ -81,6 +89,10 @@ let entries = [];
 let currentIndex = -1;
 let showPreview = false;
 let activeAbortController = null;
+let lookupAbortController = null;
+let pendingSelection = null;
+let activeGlossaryRequest = null;
+const glossaryCache = new Map();
 const handledCaptureIds = new Set();
 
 function isLocalEndpoint(url) {
@@ -318,10 +330,15 @@ function renderCurrentView(resetScroll = false) {
     els.entryStatus.classList.add("loading");
     els.entryStatus.textContent = entry.statusLabel || "识别中…";
   } else if (entry.status === "done") {
-    els.entryStatus.classList.add("done");
-    els.entryStatus.textContent = entry.elapsedSec
-      ? `完成 ${entry.elapsedSec}s`
-      : formatTime(entry.capturedAt);
+    if (entry.finishWarning) {
+      els.entryStatus.classList.add("error");
+      els.entryStatus.textContent = `疑似截断 (${entry.finishWarning})`;
+    } else {
+      els.entryStatus.classList.add("done");
+      els.entryStatus.textContent = entry.elapsedSec
+        ? `完成 ${entry.elapsedSec}s`
+        : formatTime(entry.capturedAt);
+    }
   } else if (entry.status === "error") {
     els.entryStatus.classList.add("error");
     els.entryStatus.textContent = "失败";
@@ -368,6 +385,16 @@ async function streamOpenAICompatible({ dataUrl, prompt, signal, onDelta }) {
     headers["Authorization"] = `Bearer ${settings.apiKey}`;
   }
 
+  const userContent = dataUrl
+    ? [
+        { type: "text", text: prompt },
+        {
+          type: "image_url",
+          image_url: { url: dataUrl, detail: "high" }
+        }
+      ]
+    : prompt;
+
   const res = await fetch(endpoint, {
     method: "POST",
     headers,
@@ -379,13 +406,7 @@ async function streamOpenAICompatible({ dataUrl, prompt, signal, onDelta }) {
       messages: [
         {
           role: "user",
-          content: [
-            { type: "text", text: prompt },
-            {
-              type: "image_url",
-              image_url: { url: dataUrl, detail: "high" }
-            }
-          ]
+          content: userContent
         }
       ]
     })
@@ -402,39 +423,66 @@ async function streamOpenAICompatible({ dataUrl, prompt, signal, onDelta }) {
   const contentType = res.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
     const data = await res.json();
-    const content = data?.choices?.[0]?.message?.content || "";
+    const choice = data?.choices?.[0];
+    const content = choice?.message?.content || "";
     if (content) onDelta(content);
-    return;
+    return {
+      finishReason: (choice?.finish_reason || "stop").toUpperCase(),
+      blockReason: null
+    };
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let finishReason = null;
+
+  const processEvent = (eventBlock) => {
+    const dataLines = [];
+    for (const rawLine of eventBlock.split(/\r?\n/)) {
+      if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const dataStr = dataLines.join("\n").trim();
+    if (!dataStr || dataStr === "[DONE]") return;
+    try {
+      const parsed = JSON.parse(dataStr);
+      const choice = parsed?.choices?.[0];
+      if (choice?.finish_reason) {
+        finishReason = String(choice.finish_reason).toUpperCase();
+      }
+      const delta = choice?.delta?.content;
+      if (typeof delta === "string" && delta.length > 0) {
+        onDelta(delta);
+      }
+    } catch {
+      // Ignore heartbeat or non-JSON SSE events.
+    }
+  };
 
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      break;
+    }
 
     buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
+    const events = buffer.split(/\r?\n\r?\n/);
+    buffer = events.pop() || "";
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line.startsWith("data:")) continue;
-      const dataStr = line.slice(5).trim();
-      if (!dataStr || dataStr === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(dataStr);
-        const delta = parsed?.choices?.[0]?.delta?.content;
-        if (typeof delta === "string" && delta.length > 0) {
-          onDelta(delta);
-        }
-      } catch {
-        // Ignore partial or heartbeat SSE chunks.
-      }
+    for (const ev of events) {
+      if (ev.trim()) processEvent(ev);
     }
   }
+
+  if (buffer.trim()) {
+    processEvent(buffer);
+  }
+
+  return { finishReason, blockReason: null };
 }
 
 function downscaleImageDataUrl(dataUrl, maxWidth = 1440, quality = 0.78) {
@@ -467,13 +515,117 @@ function downscaleImageDataUrl(dataUrl, maxWidth = 1440, quality = 0.78) {
 function buildGeminiThinkingConfig(modelName) {
   if (settings.fastMode === false) return null;
   const m = (modelName || "").toLowerCase();
-  if (/flash-lite/.test(m) && /gemini-[34]/.test(m)) {
-    return { thinkingLevel: "minimal" };
-  }
+  // Use "low" instead of "minimal" on Gemini 3/4 (including flash-lite) because
+  // "minimal" can occasionally trigger premature EOS / truncated output.
   if (/gemini-[34]/.test(m)) {
     return { thinkingLevel: "low" };
   }
   return null;
+}
+
+function buildGeminiRequestBody({ dataUrl, prompt, modelName, allowThinkingConfig }) {
+  const partsPayload = [{ text: prompt }];
+  if (dataUrl) {
+    const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+    if (!match) {
+      throw new Error("截图编码格式异常，无法解析 base64 数据");
+    }
+    partsPayload.push({
+      inline_data: {
+        mime_type: match[1],
+        data: match[2]
+      }
+    });
+  }
+
+  const isGemini3Plus = /gemini-[34]/i.test(modelName);
+  // Gemini 3+ models must keep default temperature (1.0); passing low temperature
+  // like 0.2 can cause reasoning stalls or infinite loops.
+  const generationConfig = isGemini3Plus
+    ? { maxOutputTokens: 8192 }
+    : { temperature: 0.2, maxOutputTokens: 8192 };
+
+  const thinkingConfig = allowThinkingConfig
+    ? buildGeminiThinkingConfig(modelName)
+    : null;
+  if (thinkingConfig) {
+    generationConfig.thinkingConfig = thinkingConfig;
+  }
+
+  return {
+    thinkingConfig,
+    payload: {
+      contents: [
+        {
+          role: "user",
+          parts: partsPayload
+        }
+      ],
+      generationConfig
+    }
+  };
+}
+
+async function generateGeminiOnce({
+  dataUrl,
+  prompt,
+  signal,
+  onDelta,
+  onStage,
+  allowThinkingConfig = true
+}) {
+  const modelName = settings.model || "gemini-3.5-flash-lite";
+  const model = encodeURIComponent(modelName);
+  const key = encodeURIComponent(settings.apiKey);
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+
+  const { thinkingConfig, payload } = buildGeminiRequestBody({
+    dataUrl,
+    prompt,
+    modelName,
+    allowThinkingConfig
+  });
+
+  if (onStage) onStage("完整模式重试中");
+
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify(payload)
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => "");
+    if (res.status === 400 && thinkingConfig && allowThinkingConfig) {
+      return generateGeminiOnce({
+        dataUrl,
+        prompt,
+        signal,
+        onDelta,
+        onStage,
+        allowThinkingConfig: false
+      });
+    }
+    throw new HttpStatusError(
+      res.status,
+      `Gemini 返回 HTTP ${res.status}\n${errBody.slice(0, 400)}`
+    );
+  }
+
+  const parsed = await res.json();
+  const blockReason = parsed?.promptFeedback?.blockReason || null;
+  const candidate = parsed?.candidates?.[0];
+  const finishReason = candidate?.finishReason || null;
+  const parts = candidate?.content?.parts || [];
+  for (const p of parts) {
+    if (p.thought) continue;
+    if (typeof p.text === "string" && p.text.length > 0) {
+      onDelta(p.text);
+    }
+  }
+
+  return { finishReason, blockReason };
 }
 
 async function streamGeminiNative({
@@ -484,50 +636,19 @@ async function streamGeminiNative({
   onStage,
   allowThinkingConfig = true
 }) {
-  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-  if (!match) {
-    throw new Error("截图编码格式异常，无法解析 base64 数据");
-  }
-  const mimeType = match[1];
-  const base64Data = match[2];
-
   const modelName = settings.model || "gemini-3.5-flash-lite";
   const model = encodeURIComponent(modelName);
   const key = encodeURIComponent(settings.apiKey);
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${key}`;
 
-  const isGemini3Plus = /gemini-[34]/i.test(modelName);
-  // Gemini 3+ models must keep default temperature (1.0); passing low temperature
-  // like 0.2 can cause reasoning stalls or infinite loops.
-  const generationConfig = isGemini3Plus ? {} : { temperature: 0.2 };
-  const thinkingConfig = allowThinkingConfig
-    ? buildGeminiThinkingConfig(modelName)
-    : null;
-  if (thinkingConfig) {
-    generationConfig.thinkingConfig = thinkingConfig;
-  }
+  const { thinkingConfig, payload } = buildGeminiRequestBody({
+    dataUrl,
+    prompt,
+    modelName,
+    allowThinkingConfig
+  });
 
   if (onStage) onStage("排队等待响应");
-
-  const payload = {
-    contents: [
-      {
-        role: "user",
-        parts: [
-          { text: prompt },
-          {
-            inline_data: {
-              mime_type: mimeType,
-              data: base64Data
-            }
-          }
-        ]
-      }
-    ]
-  };
-  if (Object.keys(generationConfig).length > 0) {
-    payload.generationConfig = generationConfig;
-  }
 
   const res = await fetch(endpoint, {
     method: "POST",
@@ -560,15 +681,29 @@ async function streamGeminiNative({
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let finishReason = null;
+  let blockReason = null;
 
-  const processLine = (rawLine) => {
-    const line = rawLine.trim();
-    if (!line.startsWith("data:")) return;
-    const dataStr = line.slice(5).trim();
+  const processEvent = (eventBlock) => {
+    const dataLines = [];
+    for (const rawLine of eventBlock.split(/\r?\n/)) {
+      if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const dataStr = dataLines.join("\n").trim();
     if (!dataStr || dataStr === "[DONE]") return;
     try {
       const parsed = JSON.parse(dataStr);
-      const parts = parsed?.candidates?.[0]?.content?.parts || [];
+      if (parsed?.promptFeedback?.blockReason) {
+        blockReason = parsed.promptFeedback.blockReason;
+      }
+      const candidate = parsed?.candidates?.[0];
+      if (candidate?.finishReason) {
+        finishReason = candidate.finishReason;
+      }
+      const parts = candidate?.content?.parts || [];
       for (const p of parts) {
         if (p.thought) {
           if (onStage) onStage("模型思考中");
@@ -579,26 +714,42 @@ async function streamGeminiNative({
         }
       }
     } catch {
-      // Ignore partial chunks.
+      // Ignore malformed/partial heartbeat events.
     }
   };
 
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      break;
+    }
 
     buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || "";
+    const events = buffer.split(/\r?\n\r?\n/);
+    buffer = events.pop() || "";
 
-    for (const rawLine of lines) {
-      processLine(rawLine);
+    for (const ev of events) {
+      if (ev.trim()) processEvent(ev);
     }
   }
 
   if (buffer.trim()) {
-    processLine(buffer);
+    processEvent(buffer);
   }
+
+  return { finishReason, blockReason };
+}
+
+function isTruncatedOrIncomplete(result, text, minExpectedLen) {
+  const cleanLen = (text || "").trim().length;
+  const reason = (result?.finishReason || "").toUpperCase();
+  if (result?.blockReason) return { incomplete: true, reason: result.blockReason };
+  if (cleanLen === 0) return { incomplete: true, reason: reason || "EMPTY" };
+  if (!reason) return { incomplete: true, reason: "STREAM_CUTOFF" };
+  if (reason !== "STOP") return { incomplete: true, reason };
+  if (cleanLen < minExpectedLen) return { incomplete: true, reason: "TOO_SHORT" };
+  return { incomplete: false, reason };
 }
 
 async function runTranslationForEntry(entry) {
@@ -620,6 +771,7 @@ async function runTranslationForEntry(entry) {
   let currentStage = "发送请求中";
   entry.text = "";
   entry.elapsedSec = "";
+  entry.finishWarning = "";
   entry.status = "loading";
   entry.statusLabel = `${currentStage} 0s…`;
   renderCurrentView(true);
@@ -679,8 +831,9 @@ async function runTranslationForEntry(entry) {
         });
 
   try {
+    let result;
     try {
-      await invokeModel();
+      result = await invokeModel();
     } catch (firstErr) {
       // Auto-retry once on transient 503/429 before outputting partial text.
       if (
@@ -693,15 +846,50 @@ async function runTranslationForEntry(entry) {
         await sleep(1800, controller.signal);
         entry.statusLabel = "重新识别中…";
         renderCurrentView(false);
-        await invokeModel();
+        result = await invokeModel();
       } else {
         throw firstErr;
       }
     }
 
-    entry.status = "done";
-    entry.statusLabel = "";
+    // Check for premature stream cutoff or abnormal finishReason and auto-recover once.
+    let check = isTruncatedOrIncomplete(result, entry.text, 30);
+    if (check.incomplete) {
+      const savedPartial = entry.text;
+      entry.text = "";
+      if (entries[currentIndex]?.id === entry.id) {
+        els.resultBody.textContent = "";
+      }
+      onStage(`输出不完整 (${check.reason})，自动补全`);
+      const retryResult =
+        settings.provider === "gemini"
+          ? await generateGeminiOnce({
+              dataUrl: uploadDataUrl,
+              prompt,
+              signal: controller.signal,
+              onDelta,
+              onStage
+            })
+          : await invokeModel();
+
+      if (!entry.text.trim() && savedPartial.trim()) {
+        entry.text = savedPartial;
+      } else {
+        result = retryResult;
+      }
+      check = isTruncatedOrIncomplete(result, entry.text, 30);
+    }
+
     entry.elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    if (check.incomplete) {
+      entry.status = "done";
+      entry.statusLabel = "";
+      entry.finishWarning = check.reason;
+    } else {
+      entry.status = "done";
+      entry.statusLabel = "";
+      entry.finishWarning = "";
+    }
   } catch (err) {
     if (err.name === "AbortError") {
       entry.status = "aborted";
@@ -743,6 +931,8 @@ async function handleNewCapture(payload) {
   }
 
   closeSettings();
+  hideSelectionPill();
+  closeGlossaryCard();
   showPreview = false;
 
   if (activeAbortController) {
@@ -828,6 +1018,7 @@ els.prevPageBtn.addEventListener("click", () => {
   if (currentIndex > 0) {
     currentIndex -= 1;
     showPreview = false;
+    hideSelectionPill();
     renderCurrentView(true);
   }
 });
@@ -836,6 +1027,7 @@ els.nextPageBtn.addEventListener("click", () => {
   if (currentIndex < entries.length - 1) {
     currentIndex += 1;
     showPreview = false;
+    hideSelectionPill();
     renderCurrentView(true);
   }
 });
@@ -848,6 +1040,7 @@ els.togglePreviewBtn.addEventListener("click", () => {
 els.retryBtn.addEventListener("click", () => {
   const entry = entries[currentIndex];
   if (!entry || activeAbortController) return;
+  hideSelectionPill();
   runTranslationForEntry(entry);
 });
 
@@ -883,6 +1076,9 @@ els.clearBtn.addEventListener("click", () => {
   if (activeAbortController) {
     activeAbortController.abort();
   }
+  hideSelectionPill();
+  closeGlossaryCard();
+  glossaryCache.clear();
   entries = [];
   currentIndex = -1;
   showPreview = false;
@@ -890,10 +1086,305 @@ els.clearBtn.addEventListener("click", () => {
   renderCurrentView(true);
 });
 
-// Close settings drawer on Escape key
+// --- Contextual Term Explanation (划词名词解释) ---
+
+function hideSelectionPill() {
+  els.selectionPill.classList.add("hidden");
+  pendingSelection = null;
+}
+
+function closeGlossaryCard() {
+  if (lookupAbortController) {
+    lookupAbortController.abort();
+    lookupAbortController = null;
+  }
+  activeGlossaryRequest = null;
+  els.glossaryCard.classList.add("hidden");
+}
+
+function extractContextAroundSelection(fullText, term) {
+  if (!fullText) return "";
+  const idx = fullText.indexOf(term);
+  if (idx === -1) return fullText.slice(0, 320);
+  const start = Math.max(0, idx - 120);
+  const end = Math.min(fullText.length, idx + term.length + 140);
+  return fullText.slice(start, end).trim();
+}
+
+function buildGlossaryPrompt(term, contextSnippet) {
+  const lang = settings.targetLang || "简体中文";
+  const parts = [
+    `请用自然简练的${lang}，为阅读者解释下面这个词条（可能是专业术语、人名、机构、历史事件、外文专称或概念）：「${term}」。`,
+    "要求：",
+    "1. 先用一两句话给出清晰准确的基本定义或人物/机构身份背景。",
+    "2. 再结合下方上下文，说明该词条在当前段落里的具体所指或意义。",
+    "3. 控制在 120 到 260 字左右，直接给解释正文，不要客套开场白。"
+  ];
+  if (contextSnippet) {
+    parts.push(`当前段落上下文参考：\n"""\n${contextSnippet}\n"""`);
+  }
+  return parts.join("\n");
+}
+
+function updateSelectionPill() {
+  const entry = entries[currentIndex];
+  if (!entry || entry.status === "error" || !entry.text) {
+    hideSelectionPill();
+    return;
+  }
+
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    hideSelectionPill();
+    return;
+  }
+
+  const range = sel.getRangeAt(0);
+  if (
+    !els.resultBody.contains(range.startContainer) ||
+    !els.resultBody.contains(range.endContainer)
+  ) {
+    hideSelectionPill();
+    return;
+  }
+
+  const term = sel.toString().replace(/\s+/g, " ").trim();
+  if (!term || term.length > 100) {
+    hideSelectionPill();
+    return;
+  }
+
+  const rect = range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    hideSelectionPill();
+    return;
+  }
+
+  pendingSelection = {
+    entryId: entry.id,
+    term,
+    contextSnippet: extractContextAroundSelection(entry.text, term)
+  };
+
+  els.selectionPill.classList.remove("hidden");
+  const pillW = els.selectionPill.offsetWidth || 72;
+  const pillH = els.selectionPill.offsetHeight || 28;
+
+  const rawLeft = rect.left + rect.width / 2 - pillW / 2;
+  const left = Math.max(8, Math.min(rawLeft, window.innerWidth - pillW - 8));
+
+  let top = rect.top - pillH - 8;
+  if (top < 52) {
+    top = rect.bottom + 8;
+  }
+  top = Math.max(52, Math.min(top, window.innerHeight - pillH - 50));
+
+  els.selectionPill.style.left = `${Math.round(left)}px`;
+  els.selectionPill.style.top = `${Math.round(top)}px`;
+}
+
+async function runGlossaryLookup(req, forceRefresh = false) {
+  if (!req || !req.term) return;
+
+  if (!hasUsableAuth()) {
+    openSettings();
+    showBanner("请先在设置中填写 API Key 并保存。");
+    return;
+  }
+
+  if (lookupAbortController) {
+    lookupAbortController.abort();
+  }
+
+  activeGlossaryRequest = req;
+  const cacheKey = `${req.entryId || "global"}::${req.term}`;
+
+  els.glossaryCard.classList.remove("hidden");
+  els.glossaryTerm.textContent = req.term;
+  els.glossaryTerm.title = req.term;
+  els.glossaryBody.classList.remove("error-text");
+
+  if (!forceRefresh && glossaryCache.has(cacheKey)) {
+    els.glossaryStatus.className = "glossary-status done";
+    els.glossaryStatus.textContent = "已缓存";
+    els.glossaryBody.textContent = glossaryCache.get(cacheKey);
+    els.glossaryBody.scrollTop = 0;
+    return;
+  }
+
+  const controller = new AbortController();
+  lookupAbortController = controller;
+  const startedAt = Date.now();
+  let outputText = "";
+
+  els.glossaryRetryBtn.disabled = true;
+  els.glossaryStatus.className = "glossary-status loading";
+  els.glossaryStatus.textContent = "查询中 0s…";
+  els.glossaryBody.textContent = "";
+
+  const timer = setInterval(() => {
+    if (lookupAbortController !== controller) return;
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    els.glossaryStatus.textContent = outputText ? `输出中 ${sec}s…` : `查询中 ${sec}s…`;
+  }, 400);
+
+  const prompt = buildGlossaryPrompt(req.term, req.contextSnippet);
+  const onDelta = (chunk) => {
+    if (lookupAbortController !== controller) return;
+    outputText += chunk;
+    els.glossaryBody.textContent = outputText;
+  };
+
+  const invokeLookup = () =>
+    settings.provider === "gemini"
+      ? streamGeminiNative({
+          dataUrl: null,
+          prompt,
+          signal: controller.signal,
+          onDelta
+        })
+      : streamOpenAICompatible({
+          dataUrl: null,
+          prompt,
+          signal: controller.signal,
+          onDelta
+        });
+
+  try {
+    let result;
+    try {
+      result = await invokeLookup();
+    } catch (firstErr) {
+      if (
+        !outputText &&
+        firstErr instanceof HttpStatusError &&
+        (firstErr.status === 503 || firstErr.status === 429)
+      ) {
+        els.glossaryStatus.textContent = "服务繁忙，重试中…";
+        await sleep(1600, controller.signal);
+        result = await invokeLookup();
+      } else {
+        throw firstErr;
+      }
+    }
+
+    let check = isTruncatedOrIncomplete(result, outputText, 25);
+    if (check.incomplete && lookupAbortController === controller) {
+      const savedPartial = outputText;
+      outputText = "";
+      els.glossaryBody.textContent = "";
+      els.glossaryStatus.textContent = `不完整 (${check.reason})，重试中…`;
+
+      const retryResult =
+        settings.provider === "gemini"
+          ? await generateGeminiOnce({
+              dataUrl: null,
+              prompt,
+              signal: controller.signal,
+              onDelta
+            })
+          : await invokeLookup();
+
+      if (!outputText.trim() && savedPartial.trim()) {
+        outputText = savedPartial;
+        els.glossaryBody.textContent = outputText;
+      } else {
+        result = retryResult;
+      }
+      check = isTruncatedOrIncomplete(result, outputText, 25);
+    }
+
+    if (lookupAbortController === controller) {
+      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+      if (check.incomplete) {
+        els.glossaryStatus.className = "glossary-status error";
+        els.glossaryStatus.textContent = `疑似截断 (${check.reason})`;
+      } else {
+        els.glossaryStatus.className = "glossary-status done";
+        els.glossaryStatus.textContent = `完成 ${elapsed}s`;
+        if (outputText.trim()) {
+          glossaryCache.set(cacheKey, outputText.trim());
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    if (lookupAbortController === controller) {
+      els.glossaryStatus.className = "glossary-status error";
+      els.glossaryStatus.textContent = "失败";
+      els.glossaryBody.classList.add("error-text");
+      els.glossaryBody.textContent = `名词解释请求失败：${err.message}`;
+    }
+  } finally {
+    clearInterval(timer);
+    if (lookupAbortController === controller) {
+      lookupAbortController = null;
+      els.glossaryRetryBtn.disabled = false;
+    }
+  }
+}
+
+els.resultBody.addEventListener("mouseup", () => {
+  setTimeout(updateSelectionPill, 0);
+});
+
+els.resultBody.addEventListener("keyup", () => {
+  setTimeout(updateSelectionPill, 0);
+});
+
+els.reader.addEventListener("scroll", hideSelectionPill, { passive: true });
+
+// Prevent mousedown on the pill from clearing the highlighted selection before click fires.
+els.selectionPill.addEventListener("mousedown", (e) => {
+  e.preventDefault();
+});
+
+els.selectionPill.addEventListener("click", () => {
+  if (!pendingSelection) return;
+  const req = { ...pendingSelection };
+  hideSelectionPill();
+  runGlossaryLookup(req, false);
+});
+
+els.glossaryCloseBtn.addEventListener("click", closeGlossaryCard);
+
+els.glossaryRetryBtn.addEventListener("click", () => {
+  if (!activeGlossaryRequest) return;
+  runGlossaryLookup(activeGlossaryRequest, true);
+});
+
+els.glossaryCopyBtn.addEventListener("click", async () => {
+  const text = els.glossaryBody.textContent.trim();
+  if (!text || els.glossaryBody.classList.contains("error-text")) return;
+  await navigator.clipboard.writeText(
+    activeGlossaryRequest ? `${activeGlossaryRequest.term}\n${text}` : text
+  );
+  const prev = els.glossaryCopyBtn.textContent;
+  els.glossaryCopyBtn.textContent = "已复制";
+  setTimeout(() => {
+    els.glossaryCopyBtn.textContent = prev;
+  }, 1200);
+});
+
+document.addEventListener("mousedown", (e) => {
+  if (
+    !els.selectionPill.classList.contains("hidden") &&
+    !els.selectionPill.contains(e.target) &&
+    !els.resultBody.contains(e.target)
+  ) {
+    hideSelectionPill();
+  }
+});
+
+// Close overlays on Escape key
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !els.settingsOverlay.classList.contains("hidden")) {
+  if (e.key !== "Escape") return;
+  if (!els.settingsOverlay.classList.contains("hidden")) {
     closeSettings();
+  } else if (!els.glossaryCard.classList.contains("hidden")) {
+    closeGlossaryCard();
+  } else if (!els.selectionPill.classList.contains("hidden")) {
+    hideSelectionPill();
   }
 });
 
