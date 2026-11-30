@@ -12,6 +12,7 @@
       <span id="captureBtnText">截取并翻译当前屏</span>
     </button>
     <button id="stopBtn" class="btn btn-danger hidden">停止</button>
+    <button id="openIndexBtn" class="btn btn-ghost" title="查看与搜索已收藏的概念索引">索引</button>
     <button id="openSettingsBtn" class="btn btn-ghost" title="打开模型与接口设置">设置</button>
   </header>
 
@@ -64,13 +65,44 @@
         <span id="glossaryStatus" class="glossary-status"></span>
       </div>
       <div class="glossary-actions">
-        <button id="glossaryRetryBtn" class="text-btn" type="button" title="重新解释">重查</button>
+        <button id="glossarySaveBtn" class="text-btn" type="button" title="加入概念索引以便日后查找">加入索引</button>
+        <button id="glossaryRetryBtn" class="text-btn" type="button" title="结合当前语境重新解释">重查</button>
         <button id="glossaryCopyBtn" class="text-btn" type="button" title="复制解释">复制</button>
         <button id="glossaryCloseBtn" class="icon-btn" type="button" title="关闭名词解释">✕</button>
       </div>
     </div>
+    <div id="glossaryWikiBar" class="glossary-wiki-bar hidden"></div>
     <div id="glossaryBody" class="glossary-body"></div>
   </section>
+
+  <!-- Concept Index Overlay Drawer -->
+  <div id="indexOverlay" class="settings-overlay hidden" role="dialog" aria-modal="true" aria-label="概念索引">
+    <div id="indexBackdrop" class="settings-backdrop"></div>
+    <section class="settings-drawer index-drawer">
+      <div class="settings-header">
+        <span class="settings-title">概念索引 <span id="indexCount" class="index-count">0</span></span>
+        <div class="index-header-actions">
+          <button id="exportMdBtn" class="text-btn" type="button" title="导出为 Markdown 文件">导出MD</button>
+          <button id="exportJsonBtn" class="text-btn" type="button" title="导出 JSON 备份">备份</button>
+          <button id="importJsonBtn" class="text-btn" type="button" title="从 JSON 备份导入合并">导入</button>
+          <input id="importJsonInput" type="file" accept=".json,application/json" class="hidden" />
+          <button id="closeIndexBtn" class="icon-btn" type="button" title="关闭索引">✕</button>
+        </div>
+      </div>
+
+      <div class="index-toolbar">
+        <input
+          id="indexSearchInput"
+          type="search"
+          placeholder="搜索词条、释义、备注或来源文献…"
+          autocomplete="off"
+        />
+        <div id="indexFeedback" class="index-feedback hidden"></div>
+      </div>
+
+      <div id="indexList" class="index-list"></div>
+    </section>
+  </div>
 
   <!-- Settings Overlay Drawer -->
   <div id="settingsOverlay" class="settings-overlay hidden" role="dialog" aria-modal="true" aria-label="插件设置">
@@ -146,6 +178,13 @@
           <label>
             <input id="useContextCheckbox" type="checkbox" checked />
             携带上一屏译文末尾作为上下文（减少跨屏断句和术语漂移）
+          </label>
+        </div>
+
+        <div class="field checkbox-field">
+          <label>
+            <input id="useWikiCheckbox" type="checkbox" checked />
+            名词解释时接入维基百科交叉核对（网络不可达时自动降级）
           </label>
         </div>
 

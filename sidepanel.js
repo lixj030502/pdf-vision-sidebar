@@ -6,6 +6,7 @@ const DEFAULT_SETTINGS = {
   targetLang: "简体中文",
   fastMode: true,
   useContext: true,
+  useWiki: true,
   extraPrompt: ""
 };
 
@@ -37,6 +38,7 @@ const els = {
   captureBtn: document.getElementById("captureBtn"),
   captureBtnText: document.getElementById("captureBtnText"),
   stopBtn: document.getElementById("stopBtn"),
+  openIndexBtn: document.getElementById("openIndexBtn"),
   openSettingsBtn: document.getElementById("openSettingsBtn"),
   statusBanner: document.getElementById("statusBanner"),
   reader: document.getElementById("reader"),
@@ -72,15 +74,29 @@ const els = {
   targetLangSelect: document.getElementById("targetLangSelect"),
   fastModeCheckbox: document.getElementById("fastModeCheckbox"),
   useContextCheckbox: document.getElementById("useContextCheckbox"),
+  useWikiCheckbox: document.getElementById("useWikiCheckbox"),
   extraPromptInput: document.getElementById("extraPromptInput"),
   selectionPill: document.getElementById("selectionPill"),
   glossaryCard: document.getElementById("glossaryCard"),
   glossaryTerm: document.getElementById("glossaryTerm"),
   glossaryStatus: document.getElementById("glossaryStatus"),
+  glossarySaveBtn: document.getElementById("glossarySaveBtn"),
   glossaryRetryBtn: document.getElementById("glossaryRetryBtn"),
   glossaryCopyBtn: document.getElementById("glossaryCopyBtn"),
   glossaryCloseBtn: document.getElementById("glossaryCloseBtn"),
-  glossaryBody: document.getElementById("glossaryBody")
+  glossaryWikiBar: document.getElementById("glossaryWikiBar"),
+  glossaryBody: document.getElementById("glossaryBody"),
+  indexOverlay: document.getElementById("indexOverlay"),
+  indexBackdrop: document.getElementById("indexBackdrop"),
+  closeIndexBtn: document.getElementById("closeIndexBtn"),
+  indexCount: document.getElementById("indexCount"),
+  indexSearchInput: document.getElementById("indexSearchInput"),
+  indexFeedback: document.getElementById("indexFeedback"),
+  indexList: document.getElementById("indexList"),
+  exportMdBtn: document.getElementById("exportMdBtn"),
+  exportJsonBtn: document.getElementById("exportJsonBtn"),
+  importJsonBtn: document.getElementById("importJsonBtn"),
+  importJsonInput: document.getElementById("importJsonInput")
 };
 
 let settings = { ...DEFAULT_SETTINGS };
@@ -92,6 +108,8 @@ let activeAbortController = null;
 let lookupAbortController = null;
 let pendingSelection = null;
 let activeGlossaryRequest = null;
+let activeGlossaryResult = null;
+let conceptIndex = [];
 const glossaryCache = new Map();
 const handledCaptureIds = new Set();
 
@@ -147,6 +165,7 @@ function populateSettingsForm() {
   els.targetLangSelect.value = settings.targetLang;
   els.fastModeCheckbox.checked = settings.fastMode !== false;
   els.useContextCheckbox.checked = Boolean(settings.useContext);
+  els.useWikiCheckbox.checked = settings.useWiki !== false;
   els.extraPromptInput.value = settings.extraPrompt;
   els.modelHint.textContent = "";
   els.modelHint.className = "field-hint";
@@ -155,6 +174,7 @@ function populateSettingsForm() {
 }
 
 function openSettings() {
+  closeIndexDrawer();
   populateSettingsForm();
   els.settingsOverlay.classList.remove("hidden");
 }
@@ -181,6 +201,7 @@ async function saveSettings() {
     targetLang: els.targetLangSelect.value,
     fastMode: els.fastModeCheckbox.checked,
     useContext: els.useContextCheckbox.checked,
+    useWiki: els.useWikiCheckbox.checked,
     extraPrompt: els.extraPromptInput.value.trim()
   };
 
@@ -256,36 +277,93 @@ async function fetchAvailableModels() {
   }
 }
 
-function buildPrompt(previousTail) {
+function buildTranslationSystemInstruction(strictRetry = false) {
   const lang = settings.targetLang || "简体中文";
-  const parts = [
-    `你是一位专业学术与文档翻译助手。请阅读这张浏览器页面或 PDF 截屏中的正文内容，直接将其翻译为自然流畅、忠实原意的${lang}。`,
-    "请严格遵守以下排版与内容要求：",
-    "1. 自动忽略浏览器顶部黑色 PDF 工具栏、地址栏、按钮图标和左右灰色空白边，只翻译文档正文、标题、摘要、目录和脚注。",
-    "2. 准确判断文档阅读顺序：如果是双栏横排，先完整读完左栏再读右栏；如果是日文或中文传统竖排，按从右到左的纵列顺序阅读。",
-    "3. 遇到日文汉字上方的小字振假名注音时，不要把注音拆成独立词句或重复翻译。",
-    "4. 保留章节标题与自然分段，直接输出译文，不要添加“好的”“以下是翻译”等客套开场白。"
+  const rules = [
+    `你是一位专业学术与文档翻译助手。你的唯一任务是将截屏中的外文文档正文准确翻译为自然流畅的${lang}。`,
+    "必须严格遵守以下规则：",
+    `1. 严禁只做 OCR 原样抄录原文！必须将截屏中所有非${lang}的正文段落、标题、摘要、目录和脚注全部翻译为${lang}；如果页面内部原本就包含${lang}引文，直接保留原样即可。`,
+    "2. 即使截屏中同时出现中英双语对照、引文或涉及政治与社会学研究术语，也必须保持学术中立，将全部外文正文完整翻译，不要跳过或原样照搬外文。",
+    "3. 自动忽略浏览器顶部黑色 PDF 工具栏、地址栏、按钮图标和左右灰色空白边，不要描述页面界面。",
+    "4. 准确判断文档阅读顺序：双栏横排先完整读完左栏再读右栏；日文或中文传统竖排按从右到左的纵列顺序阅读。",
+    "5. 遇到日文汉字上方的小字振假名注音时，不要把注音拆成独立词句或重复翻译。",
+    "6. 保留章节标题与自然分段，直接输出译文正文，不要添加“好的”“以下是翻译”等客套开场白。"
   ];
 
-  if (settings.extraPrompt) {
-    parts.push(`5. 额外要求：${settings.extraPrompt}`);
-  }
-
-  if (previousTail) {
-    parts.push(
-      `以下是上一屏译文的结尾片段，仅供承接跨屏断句和保持人名术语一致，不要重复翻译这段内容：\n"""\n${previousTail}\n"""`
+  if (strictRetry) {
+    rules.push(
+      `7. 重要纠正：上一次尝试错误地原样抄录了外文而未进行翻译。本次请务必从头到尾将截屏里的全部外文正文翻译为${lang}，不要照抄未翻译的外文段落。`
     );
   }
 
-  return parts.join("\n");
+  return rules.join("\n");
+}
+
+function buildTranslationUserPrompt(previousTail, strictRetry = false) {
+  const lang = settings.targetLang || "简体中文";
+  const parts = [
+    strictRetry
+      ? `请严格将这张截屏中的全部外文文档内容完整翻译为${lang}，禁止只做 OCR 抄录原文。`
+      : `请将这张截屏中的全部文档正文完整翻译为${lang}。`
+  ];
+
+  if (settings.extraPrompt) {
+    parts.push(`额外要求：${settings.extraPrompt}`);
+  }
+
+  if (previousTail && !strictRetry) {
+    parts.push(
+      `以下是上一屏${lang}译文的结尾片段，仅供承接跨屏断句和保持人名术语一致，不要重复翻译这段内容：\n"""\n${previousTail}\n"""`
+    );
+  }
+
+  return parts.join("\n\n");
+}
+
+function matchesTargetLanguage(text, targetLang) {
+  const stripped = (text || "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\s+/g, "");
+  const hanCount = (stripped.match(/[\u4e00-\u9fff]/g) || []).length;
+  const kanaCount = (stripped.match(/[\u3040-\u30ff]/g) || []).length;
+  const latinCount = (stripped.match(/[A-Za-z]/g) || []).length;
+  const total = hanCount + kanaCount + latinCount;
+
+  if (total < 20) return true;
+
+  const hanRatio = hanCount / total;
+  const kanaRatio = kanaCount / total;
+  const latinRatio = latinCount / total;
+
+  if (targetLang === "English") {
+    if (latinRatio < 0.25 && hanRatio + kanaRatio > 0.65) {
+      return false;
+    }
+    return true;
+  }
+
+  // Target is 简体中文 or 繁體中文
+  if (hanRatio < 0.2 && latinRatio > 0.65) {
+    return false;
+  }
+  if (kanaRatio > 0.25) {
+    return false;
+  }
+  return true;
 }
 
 function getPreviousTranslationTail(excludeId) {
   if (!settings.useContext) return "";
+  const targetLang = settings.targetLang || "简体中文";
   for (let i = entries.length - 1; i >= 0; i--) {
     const item = entries[i];
     if (item.id === excludeId) continue;
-    if (item.status === "done" && item.text.trim()) {
+    if (
+      item.status === "done" &&
+      !item.finishWarning &&
+      item.text.trim() &&
+      matchesTargetLanguage(item.text, targetLang)
+    ) {
       return item.text.trim().slice(-320);
     }
   }
@@ -330,7 +408,10 @@ function renderCurrentView(resetScroll = false) {
     els.entryStatus.classList.add("loading");
     els.entryStatus.textContent = entry.statusLabel || "识别中…";
   } else if (entry.status === "done") {
-    if (entry.finishWarning) {
+    if (entry.finishWarning === "WRONG_LANGUAGE") {
+      els.entryStatus.classList.add("error");
+      els.entryStatus.textContent = "疑似未翻译（原样抄录）";
+    } else if (entry.finishWarning) {
       els.entryStatus.classList.add("error");
       els.entryStatus.textContent = `疑似截断 (${entry.finishWarning})`;
     } else {
@@ -374,7 +455,13 @@ class HttpStatusError extends Error {
   }
 }
 
-async function streamOpenAICompatible({ dataUrl, prompt, signal, onDelta }) {
+async function streamOpenAICompatible({
+  dataUrl,
+  prompt,
+  systemInstruction,
+  signal,
+  onDelta
+}) {
   const base = settings.baseUrl.replace(/\/+$/, "");
   const endpoint = base.endsWith("/chat/completions")
     ? base
@@ -395,6 +482,12 @@ async function streamOpenAICompatible({ dataUrl, prompt, signal, onDelta }) {
       ]
     : prompt;
 
+  const messages = [];
+  if (systemInstruction) {
+    messages.push({ role: "system", content: systemInstruction });
+  }
+  messages.push({ role: "user", content: userContent });
+
   const res = await fetch(endpoint, {
     method: "POST",
     headers,
@@ -403,12 +496,7 @@ async function streamOpenAICompatible({ dataUrl, prompt, signal, onDelta }) {
       model: settings.model,
       stream: true,
       temperature: 0.2,
-      messages: [
-        {
-          role: "user",
-          content: userContent
-        }
-      ]
+      messages
     })
   });
 
@@ -523,7 +611,13 @@ function buildGeminiThinkingConfig(modelName) {
   return null;
 }
 
-function buildGeminiRequestBody({ dataUrl, prompt, modelName, allowThinkingConfig }) {
+function buildGeminiRequestBody({
+  dataUrl,
+  prompt,
+  systemInstruction,
+  modelName,
+  allowThinkingConfig
+}) {
   const partsPayload = [{ text: prompt }];
   if (dataUrl) {
     const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
@@ -552,23 +646,32 @@ function buildGeminiRequestBody({ dataUrl, prompt, modelName, allowThinkingConfi
     generationConfig.thinkingConfig = thinkingConfig;
   }
 
+  const payload = {
+    contents: [
+      {
+        role: "user",
+        parts: partsPayload
+      }
+    ],
+    generationConfig
+  };
+
+  if (systemInstruction) {
+    payload.systemInstruction = {
+      parts: [{ text: systemInstruction }]
+    };
+  }
+
   return {
     thinkingConfig,
-    payload: {
-      contents: [
-        {
-          role: "user",
-          parts: partsPayload
-        }
-      ],
-      generationConfig
-    }
+    payload
   };
 }
 
 async function generateGeminiOnce({
   dataUrl,
   prompt,
+  systemInstruction,
   signal,
   onDelta,
   onStage,
@@ -582,6 +685,7 @@ async function generateGeminiOnce({
   const { thinkingConfig, payload } = buildGeminiRequestBody({
     dataUrl,
     prompt,
+    systemInstruction,
     modelName,
     allowThinkingConfig
   });
@@ -601,6 +705,7 @@ async function generateGeminiOnce({
       return generateGeminiOnce({
         dataUrl,
         prompt,
+        systemInstruction,
         signal,
         onDelta,
         onStage,
@@ -631,6 +736,7 @@ async function generateGeminiOnce({
 async function streamGeminiNative({
   dataUrl,
   prompt,
+  systemInstruction,
   signal,
   onDelta,
   onStage,
@@ -644,6 +750,7 @@ async function streamGeminiNative({
   const { thinkingConfig, payload } = buildGeminiRequestBody({
     dataUrl,
     prompt,
+    systemInstruction,
     modelName,
     allowThinkingConfig
   });
@@ -664,6 +771,7 @@ async function streamGeminiNative({
       return streamGeminiNative({
         dataUrl,
         prompt,
+        systemInstruction,
         signal,
         onDelta,
         onStage,
@@ -786,7 +894,9 @@ async function runTranslationForEntry(entry) {
   }, 500);
 
   const previousTail = getPreviousTranslationTail(entry.id);
-  const prompt = buildPrompt(previousTail);
+  const targetLang = settings.targetLang || "简体中文";
+  const systemInstruction = buildTranslationSystemInstruction(false);
+  const prompt = buildTranslationUserPrompt(previousTail, false);
 
   const uploadDataUrl =
     settings.fastMode !== false
@@ -814,18 +924,20 @@ async function runTranslationForEntry(entry) {
     }
   };
 
-  const invokeModel = () =>
+  const invokeModel = (overridePrompt = prompt, overrideSystem = systemInstruction) =>
     settings.provider === "gemini"
       ? streamGeminiNative({
           dataUrl: uploadDataUrl,
-          prompt,
+          prompt: overridePrompt,
+          systemInstruction: overrideSystem,
           signal: controller.signal,
           onDelta,
           onStage
         })
       : streamOpenAICompatible({
           dataUrl: uploadDataUrl,
-          prompt,
+          prompt: overridePrompt,
+          systemInstruction: overrideSystem,
           signal: controller.signal,
           onDelta
         });
@@ -852,25 +964,41 @@ async function runTranslationForEntry(entry) {
       }
     }
 
-    // Check for premature stream cutoff or abnormal finishReason and auto-recover once.
+    // Check for premature stream cutoff, abnormal finishReason, or verbatim OCR (wrong language).
     let check = isTruncatedOrIncomplete(result, entry.text, 30);
-    if (check.incomplete) {
+    let wrongLang = !check.incomplete && !matchesTargetLanguage(entry.text, targetLang);
+
+    if (check.incomplete || wrongLang) {
       const savedPartial = entry.text;
       entry.text = "";
       if (entries[currentIndex]?.id === entry.id) {
         els.resultBody.textContent = "";
       }
-      onStage(`输出不完整 (${check.reason})，自动补全`);
+
+      const retrySystem = wrongLang
+        ? buildTranslationSystemInstruction(true)
+        : systemInstruction;
+      const retryPrompt = wrongLang
+        ? buildTranslationUserPrompt("", true)
+        : prompt;
+
+      onStage(
+        wrongLang
+          ? "检测到未翻译，清除上下文重试"
+          : `输出不完整 (${check.reason})，自动补全`
+      );
+
       const retryResult =
         settings.provider === "gemini"
           ? await generateGeminiOnce({
               dataUrl: uploadDataUrl,
-              prompt,
+              prompt: retryPrompt,
+              systemInstruction: retrySystem,
               signal: controller.signal,
               onDelta,
               onStage
             })
-          : await invokeModel();
+          : await invokeModel(retryPrompt, retrySystem);
 
       if (!entry.text.trim() && savedPartial.trim()) {
         entry.text = savedPartial;
@@ -878,10 +1006,15 @@ async function runTranslationForEntry(entry) {
         result = retryResult;
       }
       check = isTruncatedOrIncomplete(result, entry.text, 30);
+      wrongLang = !check.incomplete && !matchesTargetLanguage(entry.text, targetLang);
     }
 
     entry.elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-    if (check.incomplete) {
+    if (wrongLang) {
+      entry.status = "done";
+      entry.statusLabel = "";
+      entry.finishWarning = "WRONG_LANGUAGE";
+    } else if (check.incomplete) {
       entry.status = "done";
       entry.statusLabel = "";
       entry.finishWarning = check.reason;
@@ -931,6 +1064,7 @@ async function handleNewCapture(payload) {
   }
 
   closeSettings();
+  closeIndexDrawer();
   hideSelectionPill();
   closeGlossaryCard();
   showPreview = false;
@@ -1086,6 +1220,532 @@ els.clearBtn.addEventListener("click", () => {
   renderCurrentView(true);
 });
 
+// --- Concept Index (概念索引) & Wikipedia Cross-Check (维基百科交叉核对) ---
+
+function normalizeTermKey(term) {
+  return (term || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function isSafeHttpUrl(url) {
+  return /^https?:\/\//i.test((url || "").trim());
+}
+
+function updateIndexBadge() {
+  const count = conceptIndex.length;
+  els.openIndexBtn.textContent = count > 0 ? `索引(${count})` : "索引";
+  els.indexCount.textContent = String(count);
+}
+
+async function loadConceptIndex() {
+  const stored = await chrome.storage.local.get("conceptIndex");
+  conceptIndex = Array.isArray(stored.conceptIndex) ? stored.conceptIndex : [];
+  updateIndexBadge();
+}
+
+async function persistConceptIndex() {
+  await chrome.storage.local.set({ conceptIndex });
+  updateIndexBadge();
+}
+
+function findConceptByTerm(term) {
+  const key = normalizeTermKey(term);
+  if (!key) return null;
+  return conceptIndex.find((item) => normalizeTermKey(item.term) === key) || null;
+}
+
+function hasSourceEntry(concept, pageUrl, contextSnippet) {
+  if (!concept || !Array.isArray(concept.sources)) return false;
+  const normUrl = (pageUrl || "").trim();
+  const normSnippet = (contextSnippet || "").trim().slice(0, 80);
+  return concept.sources.some((s) => {
+    const sameUrl = (s.pageUrl || "").trim() === normUrl;
+    const sameSnippet = (s.contextSnippet || "").trim().slice(0, 80) === normSnippet;
+    return sameUrl && (sameSnippet || !normSnippet);
+  });
+}
+
+function showIndexFeedback(msg, isError = false) {
+  if (!msg) {
+    els.indexFeedback.classList.add("hidden");
+    els.indexFeedback.textContent = "";
+    return;
+  }
+  els.indexFeedback.textContent = msg;
+  els.indexFeedback.className = isError ? "index-feedback error" : "index-feedback";
+  els.indexFeedback.classList.remove("hidden");
+  setTimeout(() => {
+    els.indexFeedback.classList.add("hidden");
+  }, 2600);
+}
+
+async function upsertConceptFromResult(resultData) {
+  if (!resultData || !resultData.term || !resultData.definition) return null;
+
+  const now = Date.now();
+  const existing = findConceptByTerm(resultData.term);
+  const newSource = {
+    pageTitle: resultData.pageTitle || "未命名文献",
+    pageUrl: resultData.pageUrl || "",
+    contextSnippet: resultData.contextSnippet || "",
+    savedAt: now
+  };
+
+  if (existing) {
+    existing.definition = resultData.definition;
+    if (resultData.wikiSource) {
+      existing.wikiSource = resultData.wikiSource;
+    }
+    if (!Array.isArray(existing.sources)) existing.sources = [];
+    if (!hasSourceEntry(existing, newSource.pageUrl, newSource.contextSnippet)) {
+      existing.sources.unshift(newSource);
+    }
+    existing.updatedAt = now;
+    conceptIndex = [existing, ...conceptIndex.filter((c) => c.id !== existing.id)];
+    await persistConceptIndex();
+    return existing;
+  }
+
+  const created = {
+    id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+    term: resultData.term.trim(),
+    definition: resultData.definition.trim(),
+    note: "",
+    wikiSource: resultData.wikiSource || null,
+    sources: [newSource],
+    createdAt: now,
+    updatedAt: now
+  };
+  conceptIndex.unshift(created);
+  await persistConceptIndex();
+  return created;
+}
+
+function formatDateShort(ts) {
+  const d = new Date(ts || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function renderConceptIndex() {
+  const q = (els.indexSearchInput.value || "").trim().toLowerCase();
+  const filtered = conceptIndex.filter((item) => {
+    if (!q) return true;
+    const hay = [
+      item.term,
+      item.definition,
+      item.note,
+      item.wikiSource?.title,
+      ...(item.sources || []).flatMap((s) => [s.pageTitle, s.contextSnippet])
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  els.indexList.innerHTML = "";
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "index-empty";
+    empty.textContent =
+      conceptIndex.length === 0
+        ? "概念索引还是空的。在译文中划词打开“名词解释”后，点击“加入索引”即可收藏到这里。"
+        : "没有匹配该关键词的概念词条。";
+    els.indexList.appendChild(empty);
+    return;
+  }
+
+  for (const item of filtered) {
+    const card = document.createElement("article");
+    card.className = "index-item";
+
+    const head = document.createElement("div");
+    head.className = "index-item-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "index-item-title-wrap";
+
+    const termEl = document.createElement("span");
+    termEl.className = "index-item-term";
+    termEl.textContent = item.term;
+    titleWrap.appendChild(termEl);
+
+    if (item.wikiSource?.url && isSafeHttpUrl(item.wikiSource.url)) {
+      const wikiLink = document.createElement("a");
+      wikiLink.className = "wiki-badge";
+      wikiLink.href = item.wikiSource.url;
+      wikiLink.target = "_blank";
+      wikiLink.rel = "noopener noreferrer";
+      wikiLink.textContent = `维基(${item.wikiSource.lang || "zh"}) ↗`;
+      wikiLink.title = `在维基百科查看：${item.wikiSource.title || item.term}`;
+      titleWrap.appendChild(wikiLink);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "index-item-actions";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "text-btn";
+    copyBtn.type = "button";
+    copyBtn.textContent = "复制";
+    copyBtn.addEventListener("click", async () => {
+      const lines = [item.term, item.definition];
+      if (item.note) lines.push(`备注：${item.note}`);
+      await navigator.clipboard.writeText(lines.join("\n\n"));
+      copyBtn.textContent = "已复制";
+      setTimeout(() => {
+        copyBtn.textContent = "复制";
+      }, 1200);
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "text-btn";
+    delBtn.type = "button";
+    delBtn.textContent = "删除";
+    delBtn.addEventListener("click", async () => {
+      conceptIndex = conceptIndex.filter((c) => c.id !== item.id);
+      await persistConceptIndex();
+      renderConceptIndex();
+      updateGlossarySaveButton();
+    });
+
+    actions.append(copyBtn, delBtn);
+    head.append(titleWrap, actions);
+
+    const defEl = document.createElement("div");
+    defEl.className = "index-item-def";
+    defEl.textContent = item.definition;
+
+    const noteInput = document.createElement("textarea");
+    noteInput.className = "index-note-input";
+    noteInput.rows = 1;
+    noteInput.placeholder = "添加个人研究备注（失焦自动保存）…";
+    noteInput.value = item.note || "";
+    noteInput.addEventListener("change", async () => {
+      item.note = noteInput.value.trim();
+      item.updatedAt = Date.now();
+      await persistConceptIndex();
+    });
+
+    card.append(head, defEl, noteInput);
+
+    if (Array.isArray(item.sources) && item.sources.length > 0) {
+      const sourcesBox = document.createElement("div");
+      sourcesBox.className = "index-sources";
+
+      for (const src of item.sources) {
+        const row = document.createElement("div");
+        row.className = "index-source-row";
+
+        const labelText = `${src.pageTitle || "未命名文献"} · ${formatDateShort(src.savedAt)}`;
+        if (src.pageUrl && isSafeHttpUrl(src.pageUrl)) {
+          const link = document.createElement("a");
+          link.className = "index-source-link";
+          link.href = src.pageUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = `出处 ↗ ${labelText}`;
+          link.title = src.pageUrl;
+          row.appendChild(link);
+        } else {
+          const span = document.createElement("span");
+          span.textContent = `出处 ${labelText}`;
+          row.appendChild(span);
+        }
+
+        if (src.contextSnippet) {
+          const snip = document.createElement("div");
+          snip.className = "index-source-snippet";
+          snip.textContent = src.contextSnippet;
+          row.appendChild(snip);
+        }
+
+        sourcesBox.appendChild(row);
+      }
+
+      card.appendChild(sourcesBox);
+    }
+
+    els.indexList.appendChild(card);
+  }
+}
+
+function openIndexDrawer() {
+  closeSettings();
+  hideSelectionPill();
+  renderConceptIndex();
+  els.indexOverlay.classList.remove("hidden");
+  els.indexSearchInput.focus();
+}
+
+function closeIndexDrawer() {
+  els.indexOverlay.classList.add("hidden");
+}
+
+function triggerFileDownload(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportConceptIndexMarkdown() {
+  if (conceptIndex.length === 0) {
+    showIndexFeedback("当前没有可导出的词条。", true);
+    return;
+  }
+  const dateTag = formatDateShort(Date.now());
+  const blocks = [`# 概念索引 (${dateTag})\n`];
+  for (const item of conceptIndex) {
+    const lines = [`## ${item.term}\n`, item.definition];
+    if (item.note) {
+      lines.push(`\n**个人备注**：${item.note}`);
+    }
+    if (item.wikiSource?.url) {
+      lines.push(
+        `\n**维基参考**：[${item.wikiSource.title || item.term}](${item.wikiSource.url})`
+      );
+    }
+    if (Array.isArray(item.sources) && item.sources.length > 0) {
+      lines.push("\n**文献出处**：");
+      for (const s of item.sources) {
+        const title = s.pageTitle || "未命名文献";
+        const ref =
+          s.pageUrl && isSafeHttpUrl(s.pageUrl) ? `[${title}](${s.pageUrl})` : title;
+        lines.push(`- ${ref} (${formatDateShort(s.savedAt)})`);
+        if (s.contextSnippet) {
+          lines.push(`  > ${s.contextSnippet.replace(/\n+/g, " ")}`);
+        }
+      }
+    }
+    blocks.push(lines.join("\n"));
+  }
+
+  triggerFileDownload(
+    `concept-index-${dateTag}.md`,
+    blocks.join("\n\n---\n\n"),
+    "text/markdown;charset=utf-8"
+  );
+  showIndexFeedback(`已导出 ${conceptIndex.length} 条概念为 Markdown。`);
+}
+
+function exportConceptIndexJson() {
+  if (conceptIndex.length === 0) {
+    showIndexFeedback("当前没有可备份的词条。", true);
+    return;
+  }
+  const dateTag = formatDateShort(Date.now());
+  const payload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    items: conceptIndex
+  };
+  triggerFileDownload(
+    `concept-index-backup-${dateTag}.json`,
+    JSON.stringify(payload, null, 2),
+    "application/json;charset=utf-8"
+  );
+  showIndexFeedback(`已备份 ${conceptIndex.length} 条概念为 JSON。`);
+}
+
+async function importConceptIndexJson(file) {
+  if (!file) return;
+  try {
+    const raw = await file.text();
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : parsed?.items;
+    if (!Array.isArray(list)) {
+      throw new Error("文件格式不正确");
+    }
+
+    let added = 0;
+    let merged = 0;
+    for (const incoming of list) {
+      if (!incoming || !incoming.term || !incoming.definition) continue;
+      const existing = findConceptByTerm(incoming.term);
+      if (existing) {
+        if (!existing.note && incoming.note) existing.note = incoming.note;
+        if (!existing.wikiSource && incoming.wikiSource) {
+          existing.wikiSource = incoming.wikiSource;
+        }
+        if (!Array.isArray(existing.sources)) existing.sources = [];
+        for (const s of incoming.sources || []) {
+          if (!hasSourceEntry(existing, s.pageUrl, s.contextSnippet)) {
+            existing.sources.push(s);
+          }
+        }
+        merged += 1;
+      } else {
+        conceptIndex.push({
+          id:
+            incoming.id ||
+            `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          term: String(incoming.term).trim(),
+          definition: String(incoming.definition).trim(),
+          note: String(incoming.note || ""),
+          wikiSource: incoming.wikiSource || null,
+          sources: Array.isArray(incoming.sources) ? incoming.sources : [],
+          createdAt: incoming.createdAt || Date.now(),
+          updatedAt: incoming.updatedAt || Date.now()
+        });
+        added += 1;
+      }
+    }
+
+    conceptIndex.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    await persistConceptIndex();
+    renderConceptIndex();
+    showIndexFeedback(`导入完成：新增 ${added} 条，合并 ${merged} 条。`);
+  } catch (err) {
+    showIndexFeedback(`导入失败：${err.message}`, true);
+  }
+}
+
+// --- Wikipedia Public Action API (zh / en / ja) ---
+
+function chooseWikiLanguages(term) {
+  const clean = (term || "").trim();
+  const hasKana = /[\u3040-\u30ff]/.test(clean);
+  const latinCount = (clean.match(/[A-Za-z]/g) || []).length;
+  const hanCount = (clean.match(/[\u4e00-\u9fff]/g) || []).length;
+
+  if (hasKana) return ["ja", "zh"];
+  if (latinCount > hanCount * 2) return ["en", "zh"];
+  return ["zh", "ja", "en"];
+}
+
+function isDisambiguationExtract(extract) {
+  const s = (extract || "").trim().slice(0, 140).toLowerCase();
+  return (
+    s.includes("may refer to:") ||
+    s.includes("可以指：") ||
+    s.includes("可以指:") ||
+    s.includes("曖昧さ回避")
+  );
+}
+
+function isRelevantWikiPage(term, page) {
+  const extract = (page?.extract || "").trim();
+  const title = (page?.title || "").trim();
+  if (!title || extract.length < 30 || isDisambiguationExtract(extract)) {
+    return false;
+  }
+
+  const normTerm = term.trim().toLowerCase();
+  const normTitle = title.toLowerCase();
+  const normIntro = extract.slice(0, 260).toLowerCase();
+
+  if (
+    normTitle === normTerm ||
+    normTitle.includes(normTerm) ||
+    normTerm.includes(normTitle) ||
+    normIntro.includes(normTerm)
+  ) {
+    return true;
+  }
+
+  // For multi-word terms (e.g. English phrases), require at least half of significant words in title/intro.
+  const tokens = normTerm.split(/[\s\-·・]+/).filter((t) => t.length >= 2);
+  if (tokens.length >= 2) {
+    const hits = tokens.filter((t) => normTitle.includes(t) || normIntro.includes(t));
+    if (hits.length >= Math.ceil(tokens.length * 0.6)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function querySingleWikipedia(lang, term, parentSignal) {
+  const timeoutCtrl = new AbortController();
+  const timer = setTimeout(() => timeoutCtrl.abort(), 3500);
+  const onParentAbort = () => timeoutCtrl.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      clearTimeout(timer);
+      return null;
+    }
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  try {
+    const params = new URLSearchParams({
+      action: "query",
+      generator: "search",
+      gsrsearch: term,
+      gsrlimit: "3",
+      prop: "extracts|info",
+      exintro: "1",
+      explaintext: "1",
+      exchars: "750",
+      inprop: "url",
+      redirects: "1",
+      format: "json",
+      origin: "*"
+    });
+    if (lang === "zh") {
+      params.set(
+        "variant",
+        settings.targetLang === "繁體中文" ? "zh-hant" : "zh-hans"
+      );
+    }
+
+    const res = await fetch(
+      `https://${lang}.wikipedia.org/w/api.php?${params.toString()}`,
+      { signal: timeoutCtrl.signal }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const pagesObj = data?.query?.pages;
+    if (!pagesObj) return null;
+
+    const pages = Object.values(pagesObj).sort(
+      (a, b) => (a.index || 99) - (b.index || 99)
+    );
+    for (const page of pages) {
+      if (isRelevantWikiPage(term, page)) {
+        return {
+          title: page.title,
+          lang,
+          url:
+            page.fullurl ||
+            `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(page.title)}`,
+          extract: page.extract.trim()
+        };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    if (parentSignal) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
+async function fetchWikipediaReference(term, parentSignal) {
+  if (settings.useWiki === false) return null;
+  const cleanTerm = (term || "").trim();
+  if (!cleanTerm || cleanTerm.length > 60) return null;
+
+  const langs = chooseWikiLanguages(cleanTerm);
+  for (const lang of langs) {
+    if (parentSignal?.aborted) return null;
+    const hit = await querySingleWikipedia(lang, cleanTerm, parentSignal);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 // --- Contextual Term Explanation (划词名词解释) ---
 
 function hideSelectionPill() {
@@ -1099,7 +1759,72 @@ function closeGlossaryCard() {
     lookupAbortController = null;
   }
   activeGlossaryRequest = null;
+  activeGlossaryResult = null;
   els.glossaryCard.classList.add("hidden");
+}
+
+function renderGlossaryWikiBar({ wikiSource, indexedConcept }) {
+  els.glossaryWikiBar.innerHTML = "";
+  const hasWiki = Boolean(wikiSource?.url && isSafeHttpUrl(wikiSource.url));
+  const hasIdx = Boolean(indexedConcept);
+
+  if (!hasWiki && !hasIdx) {
+    els.glossaryWikiBar.classList.add("hidden");
+    return;
+  }
+
+  if (hasWiki) {
+    const link = document.createElement("a");
+    link.href = wikiSource.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = `维基百科(${wikiSource.lang || "zh"}) ↗ ${wikiSource.title || ""}`;
+    els.glossaryWikiBar.appendChild(link);
+  } else if (hasIdx) {
+    const info = document.createElement("span");
+    info.textContent = `已收录概念 · 关联 ${(indexedConcept.sources || []).length} 处文献`;
+    els.glossaryWikiBar.appendChild(info);
+  }
+
+  if (hasWiki && hasIdx) {
+    const tag = document.createElement("span");
+    tag.textContent = `已索引 (${(indexedConcept.sources || []).length}处)`;
+    els.glossaryWikiBar.appendChild(tag);
+  }
+
+  els.glossaryWikiBar.classList.remove("hidden");
+}
+
+function updateGlossarySaveButton() {
+  if (!activeGlossaryResult || !activeGlossaryResult.definition) {
+    els.glossarySaveBtn.disabled = true;
+    els.glossarySaveBtn.classList.remove("saved");
+    els.glossarySaveBtn.textContent = "加入索引";
+    return;
+  }
+
+  els.glossarySaveBtn.disabled = false;
+  const existing = findConceptByTerm(activeGlossaryResult.term);
+  if (!existing) {
+    els.glossarySaveBtn.classList.remove("saved");
+    els.glossarySaveBtn.textContent = "加入索引";
+    return;
+  }
+
+  const sameSource = hasSourceEntry(
+    existing,
+    activeGlossaryResult.pageUrl,
+    activeGlossaryResult.contextSnippet
+  );
+  const sameDef = existing.definition.trim() === activeGlossaryResult.definition.trim();
+
+  if (sameSource && sameDef) {
+    els.glossarySaveBtn.classList.add("saved");
+    els.glossarySaveBtn.textContent = "已索引";
+  } else {
+    els.glossarySaveBtn.classList.remove("saved");
+    els.glossarySaveBtn.textContent = sameSource ? "更新索引" : "+收出处";
+  }
 }
 
 function extractContextAroundSelection(fullText, term) {
@@ -1111,19 +1836,28 @@ function extractContextAroundSelection(fullText, term) {
   return fullText.slice(start, end).trim();
 }
 
-function buildGlossaryPrompt(term, contextSnippet) {
+function buildGlossarySystemInstruction() {
   const lang = settings.targetLang || "简体中文";
-  const parts = [
-    `请用自然简练的${lang}，为阅读者解释下面这个词条（可能是专业术语、人名、机构、历史事件、外文专称或概念）：「${term}」。`,
-    "要求：",
-    "1. 先用一两句话给出清晰准确的基本定义或人物/机构身份背景。",
-    "2. 再结合下方上下文，说明该词条在当前段落里的具体所指或意义。",
-    "3. 控制在 120 到 260 字左右，直接给解释正文，不要客套开场白。"
-  ];
-  if (contextSnippet) {
-    parts.push(`当前段落上下文参考：\n"""\n${contextSnippet}\n"""`);
+  return [
+    `你是一位严谨的学术与百科词条助手，负责用自然简练的${lang}为文献阅读者解释选中的概念、术语、人物、机构或历史事件。`,
+    "回答原则：",
+    "1. 如果提供了维基百科词条摘要，请将你的训练知识与维基百科摘要进行交叉核对，优先采信确凿的年代、人名、机构和事实；若维基词条与当前文献所指并非同一对象，请忽略不相关词条并依据文献语境作答。",
+    "2. 先给出清晰准确的基本定义或背景身份，再结合当前文献段落语境说明它在文中的具体所指。",
+    "3. 控制在 130 到 280 字左右，直接输出解释正文，不要客套开场白。"
+  ].join("\n");
+}
+
+function buildGlossaryPrompt(term, contextSnippet, wikiRef) {
+  const parts = [`请解释词条：「${term}」。`];
+  if (wikiRef?.extract) {
+    parts.push(
+      `维基百科参考摘要（${wikiRef.lang} · ${wikiRef.title}）：\n"""\n${wikiRef.extract}\n"""`
+    );
   }
-  return parts.join("\n");
+  if (contextSnippet) {
+    parts.push(`当前文献段落上下文：\n"""\n${contextSnippet}\n"""`);
+  }
+  return parts.join("\n\n");
 }
 
 function updateSelectionPill() {
@@ -1162,6 +1896,8 @@ function updateSelectionPill() {
 
   pendingSelection = {
     entryId: entry.id,
+    pageTitle: entry.pageTitle || "未命名文献",
+    pageUrl: entry.pageUrl || "",
     term,
     contextSnippet: extractContextAroundSelection(entry.text, term)
   };
@@ -1186,29 +1922,63 @@ function updateSelectionPill() {
 async function runGlossaryLookup(req, forceRefresh = false) {
   if (!req || !req.term) return;
 
-  if (!hasUsableAuth()) {
-    openSettings();
-    showBanner("请先在设置中填写 API Key 并保存。");
-    return;
-  }
-
   if (lookupAbortController) {
     lookupAbortController.abort();
   }
 
   activeGlossaryRequest = req;
+  activeGlossaryResult = null;
   const cacheKey = `${req.entryId || "global"}::${req.term}`;
 
   els.glossaryCard.classList.remove("hidden");
   els.glossaryTerm.textContent = req.term;
   els.glossaryTerm.title = req.term;
   els.glossaryBody.classList.remove("error-text");
+  updateGlossarySaveButton();
 
+  // 1. Check persistent Concept Index first when not forcing refresh.
+  const indexed = !forceRefresh ? findConceptByTerm(req.term) : null;
+  if (indexed) {
+    els.glossaryStatus.className = "glossary-status done";
+    els.glossaryStatus.textContent = "来自索引";
+    els.glossaryBody.textContent = indexed.definition;
+    els.glossaryBody.scrollTop = 0;
+    renderGlossaryWikiBar({ wikiSource: indexed.wikiSource, indexedConcept: indexed });
+    activeGlossaryResult = {
+      term: req.term,
+      definition: indexed.definition,
+      wikiSource: indexed.wikiSource || null,
+      pageTitle: req.pageTitle,
+      pageUrl: req.pageUrl,
+      contextSnippet: req.contextSnippet
+    };
+    updateGlossarySaveButton();
+    return;
+  }
+
+  // 2. Check in-session cache.
   if (!forceRefresh && glossaryCache.has(cacheKey)) {
+    const cached = glossaryCache.get(cacheKey);
     els.glossaryStatus.className = "glossary-status done";
     els.glossaryStatus.textContent = "已缓存";
-    els.glossaryBody.textContent = glossaryCache.get(cacheKey);
+    els.glossaryBody.textContent = cached.definition;
     els.glossaryBody.scrollTop = 0;
+    renderGlossaryWikiBar({ wikiSource: cached.wikiSource, indexedConcept: null });
+    activeGlossaryResult = {
+      term: req.term,
+      definition: cached.definition,
+      wikiSource: cached.wikiSource || null,
+      pageTitle: req.pageTitle,
+      pageUrl: req.pageUrl,
+      contextSnippet: req.contextSnippet
+    };
+    updateGlossarySaveButton();
+    return;
+  }
+
+  if (!hasUsableAuth()) {
+    openSettings();
+    showBanner("请先在设置中填写 API Key 并保存。");
     return;
   }
 
@@ -1216,41 +1986,70 @@ async function runGlossaryLookup(req, forceRefresh = false) {
   lookupAbortController = controller;
   const startedAt = Date.now();
   let outputText = "";
+  let wikiRef = null;
+  let stageText = settings.useWiki !== false ? "检索维基" : "查询中";
 
   els.glossaryRetryBtn.disabled = true;
+  els.glossarySaveBtn.disabled = true;
   els.glossaryStatus.className = "glossary-status loading";
-  els.glossaryStatus.textContent = "查询中 0s…";
+  els.glossaryStatus.textContent = `${stageText} 0s…`;
   els.glossaryBody.textContent = "";
+  renderGlossaryWikiBar({ wikiSource: null, indexedConcept: null });
 
   const timer = setInterval(() => {
     if (lookupAbortController !== controller) return;
     const sec = Math.floor((Date.now() - startedAt) / 1000);
-    els.glossaryStatus.textContent = outputText ? `输出中 ${sec}s…` : `查询中 ${sec}s…`;
+    els.glossaryStatus.textContent = outputText
+      ? `输出中 ${sec}s…`
+      : `${stageText} ${sec}s…`;
   }, 400);
 
-  const prompt = buildGlossaryPrompt(req.term, req.contextSnippet);
-  const onDelta = (chunk) => {
-    if (lookupAbortController !== controller) return;
-    outputText += chunk;
-    els.glossaryBody.textContent = outputText;
-  };
-
-  const invokeLookup = () =>
-    settings.provider === "gemini"
-      ? streamGeminiNative({
-          dataUrl: null,
-          prompt,
-          signal: controller.signal,
-          onDelta
-        })
-      : streamOpenAICompatible({
-          dataUrl: null,
-          prompt,
-          signal: controller.signal,
-          onDelta
-        });
-
   try {
+    // Step A: Fast Wikipedia cross-check (3.5s timeout, graceful fallback).
+    if (settings.useWiki !== false) {
+      wikiRef = await fetchWikipediaReference(req.term, controller.signal);
+      if (controller.signal.aborted) return;
+      if (wikiRef) {
+        renderGlossaryWikiBar({
+          wikiSource: {
+            title: wikiRef.title,
+            lang: wikiRef.lang,
+            url: wikiRef.url
+          },
+          indexedConcept: findConceptByTerm(req.term)
+        });
+      }
+      stageText = wikiRef ? "交叉核对中" : "查询中";
+      const secNow = Math.floor((Date.now() - startedAt) / 1000);
+      els.glossaryStatus.textContent = `${stageText} ${secNow}s…`;
+    }
+
+    // Step B: Stream cross-checked explanation from configured LLM.
+    const sysInstruction = buildGlossarySystemInstruction();
+    const prompt = buildGlossaryPrompt(req.term, req.contextSnippet, wikiRef);
+    const onDelta = (chunk) => {
+      if (lookupAbortController !== controller) return;
+      outputText += chunk;
+      els.glossaryBody.textContent = outputText;
+    };
+
+    const invokeLookup = () =>
+      settings.provider === "gemini"
+        ? streamGeminiNative({
+            dataUrl: null,
+            prompt,
+            systemInstruction: sysInstruction,
+            signal: controller.signal,
+            onDelta
+          })
+        : streamOpenAICompatible({
+            dataUrl: null,
+            prompt,
+            systemInstruction: sysInstruction,
+            signal: controller.signal,
+            onDelta
+          });
+
     let result;
     try {
       result = await invokeLookup();
@@ -1280,6 +2079,7 @@ async function runGlossaryLookup(req, forceRefresh = false) {
           ? await generateGeminiOnce({
               dataUrl: null,
               prompt,
+              systemInstruction: sysInstruction,
               signal: controller.signal,
               onDelta
             })
@@ -1296,14 +2096,32 @@ async function runGlossaryLookup(req, forceRefresh = false) {
 
     if (lookupAbortController === controller) {
       const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+      const wikiMeta = wikiRef
+        ? { title: wikiRef.title, lang: wikiRef.lang, url: wikiRef.url }
+        : null;
+
       if (check.incomplete) {
         els.glossaryStatus.className = "glossary-status error";
         els.glossaryStatus.textContent = `疑似截断 (${check.reason})`;
       } else {
         els.glossaryStatus.className = "glossary-status done";
-        els.glossaryStatus.textContent = `完成 ${elapsed}s`;
+        els.glossaryStatus.textContent = wikiMeta
+          ? `核对完成 ${elapsed}s`
+          : `完成 ${elapsed}s`;
         if (outputText.trim()) {
-          glossaryCache.set(cacheKey, outputText.trim());
+          glossaryCache.set(cacheKey, {
+            definition: outputText.trim(),
+            wikiSource: wikiMeta
+          });
+          activeGlossaryResult = {
+            term: req.term,
+            definition: outputText.trim(),
+            wikiSource: wikiMeta,
+            pageTitle: req.pageTitle,
+            pageUrl: req.pageUrl,
+            contextSnippet: req.contextSnippet
+          };
+          updateGlossarySaveButton();
         }
       }
     }
@@ -1320,6 +2138,7 @@ async function runGlossaryLookup(req, forceRefresh = false) {
     if (lookupAbortController === controller) {
       lookupAbortController = null;
       els.glossaryRetryBtn.disabled = false;
+      updateGlossarySaveButton();
     }
   }
 }
@@ -1347,6 +2166,33 @@ els.selectionPill.addEventListener("click", () => {
 });
 
 els.glossaryCloseBtn.addEventListener("click", closeGlossaryCard);
+
+els.glossarySaveBtn.addEventListener("click", async () => {
+  if (!activeGlossaryResult || !activeGlossaryResult.definition) return;
+  const saved = await upsertConceptFromResult(activeGlossaryResult);
+  if (saved) {
+    renderGlossaryWikiBar({
+      wikiSource: saved.wikiSource,
+      indexedConcept: saved
+    });
+    updateGlossarySaveButton();
+  }
+});
+
+els.openIndexBtn.addEventListener("click", openIndexDrawer);
+els.closeIndexBtn.addEventListener("click", closeIndexDrawer);
+els.indexBackdrop.addEventListener("click", closeIndexDrawer);
+els.indexSearchInput.addEventListener("input", renderConceptIndex);
+els.exportMdBtn.addEventListener("click", exportConceptIndexMarkdown);
+els.exportJsonBtn.addEventListener("click", exportConceptIndexJson);
+els.importJsonBtn.addEventListener("click", () => {
+  els.importJsonInput.value = "";
+  els.importJsonInput.click();
+});
+els.importJsonInput.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (file) importConceptIndexJson(file);
+});
 
 els.glossaryRetryBtn.addEventListener("click", () => {
   if (!activeGlossaryRequest) return;
@@ -1381,6 +2227,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (!els.settingsOverlay.classList.contains("hidden")) {
     closeSettings();
+  } else if (!els.indexOverlay.classList.contains("hidden")) {
+    closeIndexDrawer();
   } else if (!els.glossaryCard.classList.contains("hidden")) {
     closeGlossaryCard();
   } else if (!els.selectionPill.classList.contains("hidden")) {
@@ -1399,7 +2247,7 @@ chrome.runtime.onMessage.addListener((message) => {
 });
 
 // Initialize on load
-settingsReadyPromise = loadSettings();
+settingsReadyPromise = Promise.all([loadSettings(), loadConceptIndex()]);
 (async function init() {
   await settingsReadyPromise;
   renderCurrentView(true);
