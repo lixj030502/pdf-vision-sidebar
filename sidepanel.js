@@ -78,6 +78,7 @@ const els = {
   extraPromptInput: document.getElementById("extraPromptInput"),
   selectionPill: document.getElementById("selectionPill"),
   glossaryCard: document.getElementById("glossaryCard"),
+  glossaryResizeHandle: document.getElementById("glossaryResizeHandle"),
   glossaryTerm: document.getElementById("glossaryTerm"),
   glossaryStatus: document.getElementById("glossaryStatus"),
   glossarySaveBtn: document.getElementById("glossarySaveBtn"),
@@ -1909,11 +1910,15 @@ function updateSelectionPill() {
   const rawLeft = rect.left + rect.width / 2 - pillW / 2;
   const left = Math.max(8, Math.min(rawLeft, window.innerWidth - pillW - 8));
 
+  const readerRect = els.reader.getBoundingClientRect();
+  const minTop = Math.max(52, readerRect.top + 6);
+  const maxTop = Math.max(minTop, readerRect.bottom - pillH - 6);
+
   let top = rect.top - pillH - 8;
-  if (top < 52) {
+  if (top < minTop) {
     top = rect.bottom + 8;
   }
-  top = Math.max(52, Math.min(top, window.innerHeight - pillH - 50));
+  top = Math.max(minTop, Math.min(top, maxTop));
 
   els.selectionPill.style.left = `${Math.round(left)}px`;
   els.selectionPill.style.top = `${Math.round(top)}px`;
@@ -2166,6 +2171,31 @@ els.selectionPill.addEventListener("click", () => {
 });
 
 els.glossaryCloseBtn.addEventListener("click", closeGlossaryCard);
+
+// Drag handle to adjust docked glossary panel height smoothly
+els.glossaryResizeHandle.addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  const startY = e.clientY;
+  const startHeight = els.glossaryCard.getBoundingClientRect().height;
+  const minH = 130;
+  const maxH = Math.max(minH, Math.floor(window.innerHeight * 0.68));
+
+  const onMove = (moveEvent) => {
+    const deltaY = startY - moveEvent.clientY;
+    const nextH = Math.max(minH, Math.min(maxH, startHeight + deltaY));
+    els.glossaryCard.style.height = `${Math.round(nextH)}px`;
+  };
+
+  const onUp = () => {
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+    document.body.style.userSelect = "";
+  };
+
+  document.body.style.userSelect = "none";
+  document.addEventListener("mousemove", onMove);
+  document.addEventListener("mouseup", onUp);
+});
 
 els.glossarySaveBtn.addEventListener("click", async () => {
   if (!activeGlossaryResult || !activeGlossaryResult.definition) return;

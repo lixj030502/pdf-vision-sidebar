@@ -466,26 +466,48 @@ kbd {
   background: var(--primary);
 }
 
-/* Contextual term explanation floating card */
+/* Contextual term explanation docked split panel */
 .glossary-card {
-  position: fixed;
-  left: 8px;
-  right: 8px;
-  bottom: 44px;
-  z-index: 70;
-  max-height: 46vh;
+  flex: 0 0 auto;
+  height: 36vh;
+  min-height: 130px;
+  max-height: 68vh;
   background: var(--surface);
-  border: 1px solid #d8d8d0;
-  border-radius: 10px;
-  box-shadow: 0 8px 26px rgba(15, 23, 42, 0.16);
+  border-top: 2px solid #d5dbe3;
+  box-shadow: 0 -3px 12px rgba(15, 23, 42, 0.06);
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
+.glossary-resize-handle {
+  flex-shrink: 0;
+  height: 8px;
+  background: #f6f7f9;
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+}
+
+.glossary-resize-handle::after {
+  content: "";
+  width: 30px;
+  height: 3px;
+  border-radius: 999px;
+  background: #cbd2db;
+  transition: background 0.15s ease;
+}
+
+.glossary-resize-handle:hover::after {
+  background: #9aa5b4;
+}
+
 .glossary-header {
   flex-shrink: 0;
-  padding: 8px 10px;
+  padding: 5px 10px 7px;
   background: #f6f7f9;
   border-bottom: 1px solid var(--border);
   display: flex;

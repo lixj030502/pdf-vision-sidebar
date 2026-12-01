@@ -38,6 +38,25 @@
     </div>
   </main>
 
+  <!-- Contextual Term Explanation Docked Split Panel -->
+  <section id="glossaryCard" class="glossary-card hidden" aria-label="名词解释">
+    <div id="glossaryResizeHandle" class="glossary-resize-handle" title="上下拖动调整高度"></div>
+    <div class="glossary-header">
+      <div class="glossary-title-wrap">
+        <span id="glossaryTerm" class="glossary-term"></span>
+        <span id="glossaryStatus" class="glossary-status"></span>
+      </div>
+      <div class="glossary-actions">
+        <button id="glossarySaveBtn" class="text-btn" type="button" title="加入概念索引以便日后查找">加入索引</button>
+        <button id="glossaryRetryBtn" class="text-btn" type="button" title="结合当前语境重新解释">重查</button>
+        <button id="glossaryCopyBtn" class="text-btn" type="button" title="复制解释">复制</button>
+        <button id="glossaryCloseBtn" class="icon-btn" type="button" title="关闭名词解释">✕</button>
+      </div>
+    </div>
+    <div id="glossaryWikiBar" class="glossary-wiki-bar hidden"></div>
+    <div id="glossaryBody" class="glossary-body"></div>
+  </section>
+
   <footer id="bottombar" class="bottombar hidden">
     <div class="pager">
       <button id="prevPageBtn" class="icon-btn" title="上一屏">‹</button>
@@ -56,24 +75,6 @@
 
   <!-- Floating selection trigger pill -->
   <button id="selectionPill" class="selection-pill hidden" type="button">名词解释</button>
-
-  <!-- Contextual Term Explanation Card -->
-  <section id="glossaryCard" class="glossary-card hidden" aria-label="名词解释">
-    <div class="glossary-header">
-      <div class="glossary-title-wrap">
-        <span id="glossaryTerm" class="glossary-term"></span>
-        <span id="glossaryStatus" class="glossary-status"></span>
-      </div>
-      <div class="glossary-actions">
-        <button id="glossarySaveBtn" class="text-btn" type="button" title="加入概念索引以便日后查找">加入索引</button>
-        <button id="glossaryRetryBtn" class="text-btn" type="button" title="结合当前语境重新解释">重查</button>
-        <button id="glossaryCopyBtn" class="text-btn" type="button" title="复制解释">复制</button>
-        <button id="glossaryCloseBtn" class="icon-btn" type="button" title="关闭名词解释">✕</button>
-      </div>
-    </div>
-    <div id="glossaryWikiBar" class="glossary-wiki-bar hidden"></div>
-    <div id="glossaryBody" class="glossary-body"></div>
-  </section>
 
   <!-- Concept Index Overlay Drawer -->
   <div id="indexOverlay" class="settings-overlay hidden" role="dialog" aria-modal="true" aria-label="概念索引">
